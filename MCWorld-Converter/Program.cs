@@ -1,213 +1,234 @@
 ﻿using System;
-using System.Collections.Generic;
 using System.IO;
-using System.Net.Security;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Windows.Forms;
-using Microsoft.WindowsAPICodePack.Dialogs;
-using static MS.WindowsAPICodePack.Internal.CoreNativeMethods;
 
 namespace MCWorld_Converter
 {
     internal static class Program
     {
-        [DllImport("XOREncryptDLL.dll", EntryPoint = "check_file_is_encrypt", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Auto)]
-        static extern int FileEncryptionCheck(IntPtr Src);
-        [DllImport("XOREncryptDLL.dll", EntryPoint = "decrypt_file", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Auto)]
-        static extern int DecryptFile(IntPtr Src, int SrcLength, out IntPtr Buff, out int Length);
-        [DllImport("XOREncryptDLL.dll", EntryPoint = "encrypt_file", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Auto)]
-        static extern int EncryptFile(IntPtr Src, int SrcLength, out IntPtr Buff, out int Length);
-
-        static string targetSavePath;
-        static int type;
-        static string logFilePath = Environment.CurrentDirectory + "\\ConvertLog.txt";
+        private const string HelpText =
+            "Minecraft 中国版基岩存档转换器\n" +
+            "\n" +
+            "用法：\n" +
+            "  \"Minecraft World Converter.exe\" <存档文件夹> <0|1> [--no-backup]\n" +
+            "    0  解密（中国版 → 国际版）\n" +
+            "    1  加密（国际版 → 中国版）\n" +
+            "    --no-backup  转换前不备份将被修改的文件\n" +
+            "  不带参数运行：弹出文件夹选择窗口。\n" +
+            "  -h / --help：显示本帮助。\n";
 
         [STAThread]
-        static int Main(string[] args)
+        private static int Main(string[] args)
         {
-            File.Delete(logFilePath);
-
-            if (args.Length == 2)
+            try
             {
-                if (Directory.Exists(args[0]))
-                    targetSavePath = args[0];
-                else
-                    throw new Exception("命令行参数所指定的文件夹路径不存在");
+                if (args.Length == 0)
+                    return RunInteractive();
 
-                if (args[1] == "0" || args[1] == "1")
+                if (IsHelpRequest(args))
                 {
-                    switch (args[1])
-                    {
-                        case "0":
-                            type = 0; break;
-                        default:
-                            type = 1; break;
-                    }
-                }
-                else throw new Exception("0为解密；1为加密");
-
-            }
-            else
-            {
-                Console.Write("选择需要转换的存档文件夹路径：");
-                CommonOpenFileDialog dialog = new()
-                {
-                    IsFolderPicker = true,
-                    RestoreDirectory = true,
-                    Title = "选择需要转换的存档文件夹路径："
-                };
-                if (dialog.ShowDialog() == CommonFileDialogResult.Ok)
-                {
-                    targetSavePath = dialog.FileName;
-                    Console.WriteLine(targetSavePath);
-                }
-                else
+                    Console.WriteLine(HelpText);
                     return 0;
-
-                bool success = false;
-                while(!success)
-                {
-                    Console.Write("请输入目标任务类型，输入0为解密，1为加密：");
-                    char key = (char)Console.Read();
-                    switch (key) 
-                    {
-                        case '0':
-                            type = 0;
-                            success = true;
-                            break;
-                        case '1':
-                            type = 1;
-                            success = true;
-                            break;
-                        default:
-                            Console.WriteLine("请输入正确值");
-                            break;
-                    }
                 }
+
+                CommandOptions options = ParseArguments(args);
+                return RunConversion(options.TargetPath, options.Mode, options.CreateBackup, false);
+            }
+            catch (ArgumentException ex)
+            {
+                Console.Error.WriteLine("参数错误：" + ex.Message);
+                Console.Error.WriteLine();
+                Console.Error.WriteLine(HelpText);
+                return 2;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("发生未处理的错误：" + ex);
+                return 1;
+            }
+        }
+
+        private static bool IsHelpRequest(string[] args)
+        {
+            if (args.Length != 1)
+                return false;
+
+            string value = args[0];
+            return value == "-h" || value == "--help" || value == "/?" || value == "-?";
+        }
+
+        private static CommandOptions ParseArguments(string[] args)
+        {
+            if (args.Length < 2 || args.Length > 3)
+                throw new ArgumentException("参数数量不正确，应为 <存档文件夹> <0|1> [--no-backup]。");
+
+            string targetPath = args[0];
+            if (!Directory.Exists(targetPath))
+                throw new ArgumentException("指定的存档文件夹不存在：" + targetPath);
+
+            ConversionMode mode;
+            if (args[1] == "0")
+                mode = ConversionMode.Decrypt;
+            else if (args[1] == "1")
+                mode = ConversionMode.Encrypt;
+            else
+                throw new ArgumentException("第二个参数必须是 0（解密）或 1（加密）。");
+
+            bool createBackup = true;
+            if (args.Length == 3)
+            {
+                if (args[2] == "--no-backup")
+                    createBackup = false;
+                else
+                    throw new ArgumentException("无法识别的选项：" + args[2]);
             }
 
-            if(type == 0)
+            return new CommandOptions(Path.GetFullPath(targetPath), mode, createBackup);
+        }
+
+        private static int RunInteractive()
+        {
+            Console.WriteLine("Minecraft 中国版基岩存档转换器");
+
+            string targetPath;
+            using (FolderBrowserDialog dialog = new FolderBrowserDialog())
             {
-                DirectoryInfo info = new(targetSavePath);
-                List<FileInfo> files = new();
-                foreach (DirectoryInfo dirinfo in info.GetDirectories())
-                {
-                    foreach (FileInfo file in dirinfo.GetFiles())
-                        files.Add(file);
-                }
-                foreach (FileInfo file in info.GetFiles())
-                    files.Add(file);
+                dialog.Description = "选择需要转换的存档文件夹（包含 level.dat 的文件夹）";
+                dialog.ShowNewFolderButton = false;
+                if (dialog.ShowDialog() != DialogResult.OK)
+                    return 0;
+                targetPath = dialog.SelectedPath;
+            }
 
-                Console.WriteLine("开始检查目标存档文件夹并生成已加密文件列表：");
-                File.AppendAllLines(logFilePath, new string[] { "开始检查目标存档文件夹并生成已加密文件列表：" });
-                List<FileInfo> toDecrypt = new();
-
-                foreach (FileInfo file in files)
-                {
-                    byte[] targetFilePath = Encoding.UTF8.GetBytes(file.FullName);
-                    GCHandle handle = GCHandle.Alloc(targetFilePath, GCHandleType.Pinned);
-                    IntPtr intPtr = handle.AddrOfPinnedObject();
-                    if (FileEncryptionCheck(intPtr) == 1)
-                    {
-                        toDecrypt.Add(file);
-                        Console.WriteLine("文件 " + file.Name + " 已加密");
-                        File.AppendAllLines(logFilePath, new string[] { "文件 " + file.Name + " 已加密" });
-                    }
-                    handle.Free();
-                }
-
-                Console.WriteLine("开始解密列表中文件夹：");
-                File.AppendAllLines(logFilePath, new string[] { "开始解密列表中文件夹：" });
-                foreach (FileInfo file in toDecrypt)
-                {
-                    byte[] targetFilePath = Encoding.UTF8.GetBytes(file.FullName);
-                    GCHandle handle = GCHandle.Alloc(targetFilePath, GCHandleType.Pinned);
-                    IntPtr intPtr = handle.AddrOfPinnedObject();
-                    IntPtr resultPathPtr = IntPtr.Zero;
-                    int Length = 0;
-                    if (DecryptFile(intPtr, file.FullName.Length, out resultPathPtr, out Length) != 0)
-                    {
-                        Console.WriteLine(file.Name + " 解密失败");
-                        File.AppendAllLines(logFilePath, new string[] { file.Name + " 解密失败" });
-                        return 1;
-                    }
-                    byte[] resultPath = new byte[Length];
-                    Marshal.Copy(resultPathPtr, resultPath, 0, Length);
-                    handle.Free();
-                    Marshal.FreeHGlobal(resultPathPtr);
-
-                    File.Copy(Encoding.UTF8.GetString(resultPath), file.FullName, true);
-                    File.Delete(Encoding.UTF8.GetString(resultPath));
-                    Console.WriteLine(file.Name + " 解密成功");
-                    File.AppendAllLines(logFilePath, new string[] { file.Name + " 解密成功" });
-                }
-                Console.WriteLine("给定存档解密已完全成功，未出现错误");
-                File.AppendAllLines(logFilePath, new string[] { "给定存档解密已完全成功，未出现错误" });
-                MessageBox.Show("给定存档解密已完全成功，未出现错误。请将文件夹直接放入国际版游戏存档文件夹即可。", "成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
-
+            ConversionMode? mode = PromptMode();
+            if (!mode.HasValue)
                 return 0;
-            }
-            else 
+
+            bool createBackup = PromptBackup();
+            return RunConversion(Path.GetFullPath(targetPath), mode.Value, createBackup, true);
+        }
+
+        private static ConversionMode? PromptMode()
+        {
+            while (true)
             {
-                DirectoryInfo info = new(targetSavePath);
-                List<FileInfo> files = new();
-                foreach (DirectoryInfo dirinfo in info.GetDirectories())
-                {
-                    foreach (FileInfo file in dirinfo.GetFiles())
-                        files.Add(file);
-                }
-                foreach (FileInfo file in info.GetFiles())
-                    files.Add(file);
+                Console.Write("请输入目标类型，0 为解密（中国版→国际版），1 为加密（国际版→中国版）：");
+                string input = Console.ReadLine();
+                if (input == null)
+                    return null;
 
-                Console.WriteLine("开始检查目标存档文件夹并生成需加密文件列表：");
-                File.AppendAllLines(logFilePath, new string[] { "开始检查目标存档文件夹并生成需加密文件列表：" });
-                List<FileInfo> toEncrypt = new();
+                input = input.Trim();
+                if (input == "0")
+                    return ConversionMode.Decrypt;
+                if (input == "1")
+                    return ConversionMode.Encrypt;
 
-                foreach(FileInfo file in files)
-                {
-                    if (file.Name.Contains(".ldb") ||
-                       file.Name.Contains("CURRENT") ||
-                       file.Name.Contains("MANIFEST"))
-                    {
-                        Console.WriteLine(file.Name + " 需加密");
-                        toEncrypt.Add(file);
-                    }
-                }
-
-                Console.WriteLine("开始加密列表中文件夹：");
-                File.AppendAllLines(logFilePath, new string[] { "开始加密列表中文件夹：" });
-                foreach (FileInfo file in toEncrypt)
-                {
-                    byte[] targetFilePath = Encoding.UTF8.GetBytes(file.FullName);
-                    GCHandle handle = GCHandle.Alloc(targetFilePath, GCHandleType.Pinned);
-                    IntPtr intPtr = handle.AddrOfPinnedObject();
-                    IntPtr resultPathPtr = IntPtr.Zero;
-                    int Length = 0;
-                    if (EncryptFile(intPtr, file.FullName.Length, out resultPathPtr, out Length) != 0)
-                    {
-                        Console.WriteLine(file.Name + " 加密失败");
-                        File.AppendAllLines(logFilePath, new string[] { file.Name + " 加密失败" });
-                        return 1;
-                    }
-                    byte[] resultPath = new byte[Length];
-                    Marshal.Copy(resultPathPtr, resultPath, 0, Length);
-                    handle.Free();
-                    Marshal.FreeHGlobal(resultPathPtr);
-
-                    File.Copy(Encoding.UTF8.GetString(resultPath), file.FullName, true);
-                    File.Delete(Encoding.UTF8.GetString(resultPath));
-                    Console.WriteLine(file.Name + " 加密成功");
-                    File.AppendAllLines(logFilePath, new string[] { file.Name + " 加密成功" });
-                }
-                File.WriteAllText(targetSavePath + "\\netease_world_behavior_packs.json", "null");
-                File.WriteAllText(targetSavePath + "\\netease_world_recource_packs.json", "null");
-                Console.WriteLine("给定存档加密已完全成功，未出现错误");
-                File.AppendAllLines(logFilePath, new string[] { "给定存档加密已完全成功，未出现错误" });
-                MessageBox.Show("给定存档加密已完全成功，未出现错误。请将存档文件导入至中国版即可", "成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
-
-                return 0; 
+                Console.WriteLine("请输入 0 或 1。");
             }
+        }
+
+        private static bool PromptBackup()
+        {
+            while (true)
+            {
+                Console.Write("转换前是否备份将被修改的文件？(Y/n，默认 Y)：");
+                string input = Console.ReadLine();
+                if (input == null)
+                    return true;
+
+                input = input.Trim();
+                if (input.Length == 0 ||
+                    input.Equals("y", StringComparison.OrdinalIgnoreCase) ||
+                    input.Equals("yes", StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                if (input.Equals("n", StringComparison.OrdinalIgnoreCase) ||
+                    input.Equals("no", StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                Console.WriteLine("请输入 Y 或 n。");
+            }
+        }
+
+        private static int RunConversion(string targetPath, ConversionMode mode, bool createBackup, bool interactive)
+        {
+            ConversionLogger log = new ConversionLogger();
+            try
+            {
+                log.Info("目标存档：" + targetPath);
+                log.Info("模式：" + (mode == ConversionMode.Decrypt ? "解密（中国版 → 国际版）" : "加密（国际版 → 中国版）") +
+                         "，备份：" + (createBackup ? "开" : "关"));
+                if (!log.FileLoggingEnabled)
+                    Console.Error.WriteLine("无法写入日志文件，本次仅输出到控制台。");
+
+                WorldConverter converter = new WorldConverter(log, createBackup);
+                ConversionSummary summary = converter.Convert(targetPath, mode);
+
+                bool success = summary.Failed == 0;
+                string message;
+                if (summary.Converted == 0 && summary.Failed == 0)
+                {
+                    message = "没有找到需要处理的文件。";
+                }
+                else if (success)
+                {
+                    if (mode == ConversionMode.Decrypt)
+                        message = "解密完成：成功 " + summary.Converted + " 个，跳过 " + summary.Skipped + " 个。\n" +
+                                  "请将存档文件夹放入国际版游戏存档目录。";
+                    else
+                        message = "加密完成：成功 " + summary.Converted + " 个，跳过 " + summary.Skipped + " 个。\n" +
+                                  "请将存档文件夹导入中国版。";
+                }
+                else
+                {
+                    message = "处理完成，但有 " + summary.Failed + " 个文件失败；成功 " + summary.Converted +
+                              " 个，跳过 " + summary.Skipped + " 个。\n请查看日志：" + log.LogFilePath;
+                }
+
+                if (summary.BackupDirectory != null)
+                    message += "\n备份目录：" + summary.BackupDirectory;
+                message += "\n日志：" + log.LogFilePath;
+
+                if (interactive)
+                {
+                    MessageBox.Show(message, success ? "完成" : "部分失败", MessageBoxButtons.OK,
+                        success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                }
+                else
+                {
+                    Console.WriteLine(message);
+                }
+
+                return success ? 0 : 1;
+            }
+            catch (Exception ex)
+            {
+                log.Error("转换失败：" + ex.Message);
+                if (interactive)
+                {
+                    MessageBox.Show("转换失败：" + ex.Message + "\n日志：" + log.LogFilePath, "失败",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                else
+                {
+                    Console.Error.WriteLine("转换失败：" + ex.Message);
+                }
+                return 1;
+            }
+        }
+    }
+
+    internal sealed class CommandOptions
+    {
+        public string TargetPath { get; private set; }
+        public ConversionMode Mode { get; private set; }
+        public bool CreateBackup { get; private set; }
+
+        public CommandOptions(string targetPath, ConversionMode mode, bool createBackup)
+        {
+            TargetPath = targetPath;
+            Mode = mode;
+            CreateBackup = createBackup;
         }
     }
 }
